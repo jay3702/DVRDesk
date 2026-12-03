@@ -12,10 +12,60 @@
 //! deciding whether to prepend the server base. `resolve` handles both.
 
 pub fn resolve(server_url: &str, raw: &str) -> String {
-    if raw.starts_with("http://") || raw.starts_with("https://") {
+    let url = if raw.starts_with("http://") || raw.starts_with("https://") {
         raw.to_string()
     } else {
         format!("{}{}", server_url.trim_end_matches('/'), raw)
+    };
+    proxy_generic_banner(url)
+}
+
+/// Channels DVR gives shows with no real artwork a generic placeholder at
+/// `<dvr>/tvbanners/generic/...png` — a path the DVR itself doesn't serve
+/// (404, confirmed via `curl` on both of this user's servers). The same
+/// file is served by its image proxy at `<dvr>/tmsimg/tvbanners/...`, and
+/// other shows get the equivalent `tmsimg.fancybits.co/tvbanners/...` URL,
+/// which works. So a DVR-hosted `/tvbanners/` path goes via the proxy.
+fn proxy_generic_banner(url: String) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url;
+    };
+    let path_start = url[scheme_end + 3..]
+        .find('/')
+        .map_or(url.len(), |i| scheme_end + 3 + i);
+    let host = &url[scheme_end + 3..path_start];
+    if host.ends_with("fancybits.co") || !url[path_start..].starts_with("/tvbanners/") {
+        return url;
+    }
+    format!("{}/tmsimg{}", &url[..path_start], &url[path_start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    #[test]
+    fn dvr_generic_banners_go_through_the_image_proxy() {
+        let dvr = "http://192.168.3.150:8089";
+        assert_eq!(
+            resolve(
+                dvr,
+                "http://192.168.3.150:8089/tvbanners/generic/generic_tvbanners_h6.png"
+            ),
+            "http://192.168.3.150:8089/tmsimg/tvbanners/generic/generic_tvbanners_h6.png"
+        );
+        assert_eq!(
+            resolve(dvr, "/tvbanners/generic/generic_tvbanners_h6.png"),
+            "http://192.168.3.150:8089/tmsimg/tvbanners/generic/generic_tvbanners_h6.png"
+        );
+        // Already working URLs are left alone.
+        for ok in [
+            "https://tmsimg.fancybits.co/tvbanners/generic/generic_tvbanners_h6.png",
+            "https://tmsimg.fancybits.co/assets/p24440871_b_h9_ac.jpg?w=720&h=540",
+            "http://192.168.3.150:8089/dvr/files/101673/preview.jpg",
+        ] {
+            assert_eq!(resolve(dvr, ok), ok);
+        }
     }
 }
 
