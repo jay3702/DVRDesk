@@ -18,8 +18,9 @@ This file adds the decision context that is usually missing from commit messages
 
 - Request: while popped out, moving the mouse anywhere on screen, even outside the pop-out, brought the player controls back. Docked, only movement over the DVRDesk window does.
 - Symptom: the idle check also counted `pointer.motion()`, raw device motion. eframe 0.29 sends raw motion to the *focused* viewport whatever the pointer position, and the pop-out keeps focus while watching.
-- Solution: raw motion counts only while `pointer.has_pointer()` (pointer over that viewport); position delta and clicks unchanged.
-- Validation: confirmed by the user in the app.
+- First fix: raw motion counted only while `pointer.has_pointer()` (pointer over that viewport). Fixed it on Ubuntu 26.04 but not on Windows. Likely cause: the pop-out is moved by dragging the video (`StartDrag`), and Windows' modal move loop can lose winit's `TrackMouseEvent` leave tracking, so no `CursorLeft` arrives and egui keeps a stale pointer position.
+- Solution: raw motion is no longer used at all. The per-frame position delta already catches movement over the window (video is drawn through mpv's render API, not a child window, so the window gets every move). Clicks and presses unchanged.
+- Validation: Linux fix confirmed by the user in the app. Windows: not yet tested.
 
 ## Native v2.5.1
 
