@@ -12,6 +12,15 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
+## Native v2.5.2
+
+### 2026-12-03 - Native: pop-out controls woke on any mouse movement
+
+- Request: while popped out, moving the mouse anywhere on screen, even outside the pop-out, brought the player controls back. Docked, only movement over the DVRDesk window does.
+- Symptom: the idle check also counted `pointer.motion()`, raw device motion. eframe 0.29 sends raw motion to the *focused* viewport whatever the pointer position, and the pop-out keeps focus while watching.
+- Solution: raw motion counts only while `pointer.has_pointer()` (pointer over that viewport); position delta and clicks unchanged.
+- Validation: confirmed by the user in the app.
+
 ## Native v2.5.1
 
 ### 2026-12-03 - Native: generic show banners
