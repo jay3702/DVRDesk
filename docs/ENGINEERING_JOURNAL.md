@@ -12,6 +12,22 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
+## Native v2.5.0
+
+### 2026-12-03 - Native: Watch Live / Play Recording everywhere, live DVR updates
+
+- Request: picking a recording in progress played the live stream instead of offering the recording; the choice was also missing from Recent, and the dialog was crowded. A CNN recording's detail page showed a red triangle. The guide should refresh only when its data is actually stale.
+- Symptoms:
+  - The guide offered the choice only when its cached `/dvr/jobs` entry had a `FileID`, and the jobs list was fetched once per visit, so a recording that started after the guide loaded tuned live.
+  - Recent/TV Shows played in-progress recordings directly, with no choice.
+  - The CNN recording's `image_url` was a generic `/tvbanners/generic/...png` that 404s on the DVR itself; egui drew its broken-image glyph.
+- Solution:
+  - One app-level play-choice dialog (`ui/play_choice.rs`) for every in-progress play: channel, start time, elapsed, Watch Live / Play Recording / Start Over. The guide re-fetches jobs on click when its cache has no file id yet.
+  - Detail artwork tries each image URL in turn, skipping any that failed.
+  - Subscribes to `/dvr/events/subscribe`, the change feed the DVR's own admin page uses (event names read from its `bundle.js`). Job/rule/file events schedule throttled background refetches (`dvr_events.rs`); `programs.set` is patched in place; `hello` (every reconnect) refreshes everything loaded. Guide listings are re-fetched when `/dvr`'s `guide.updated_at` advances (checked every 5 min on Live) or today's 24h window is 6h old. Recent's 2-minute poll runs only while the feed is down.
+  - The feed follows the active server (id and URL). Deleting the active server in Settings now goes through the same reset as a sidebar switch.
+- Validation: builds; unit tests for event parsing, refresh coalescing/throttling and the job lookup; an ignored live test connected to a real Channels DVR and received `hello` and `guide.updated_at`. Not yet observed in the app: real job/file events driving refreshes, and the new dialog's look.
+
 ## Native v2.4.1
 
 ### 2026-11-25 - Native: player controls on mouse movement, option to keep them visible
