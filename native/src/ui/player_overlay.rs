@@ -462,9 +462,13 @@ fn body(
     // `is_moving()`: that one needs a smoothed velocity built from several
     // samples within 0.1s, which ordinary movement over the video often
     // never produces, so the controls only came back on a click.
+    // Raw `motion()` comes from device events, which eframe hands to the
+    // focused window wherever the pointer is — so it only counts while the
+    // pointer is over this window, or a focused PIP window would show its
+    // controls on any mouse movement anywhere on screen.
     let pointer_active = ctx.input(|i| {
         i.pointer.delta() != egui::Vec2::ZERO
-            || i.pointer.motion().is_some_and(|m| m != egui::Vec2::ZERO)
+            || (i.pointer.has_pointer() && i.pointer.motion().is_some_and(|m| m != egui::Vec2::ZERO))
             || i.pointer.any_click()
             || i.pointer.any_pressed()
     });
