@@ -12,6 +12,15 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
+## Native v2.5.1
+
+### 2026-12-03 - Native: generic show banners
+
+- Request: "Nvidia CEO Faces Congress" (CNN) still showed a broken image after the v2.5.0 detail-page fallback.
+- Symptom: the show's own `image_url`, not just the recording's, was `<dvr>/tvbanners/generic/generic_tvbanners_h6.png`, which the DVR answers with 404 (both of the user's servers). The TV Shows grid and header use the show image with no fallback.
+- Solution: `thumb::resolve` routes DVR-hosted `/tvbanners/` paths through the DVR's image proxy, `<dvr>/tmsimg/tvbanners/...`, which serves the same file (other shows already get the working `tmsimg.fancybits.co/tvbanners/...` URL). Covers every image built through `resolve`.
+- Validation: proxy URL confirmed 200 `image/png` via `curl`; unit test for the rewrite. Not yet seen in the app.
+
 ## Native v2.5.0
 
 ### 2026-12-03 - Native: Watch Live / Play Recording everywhere, live DVR updates
