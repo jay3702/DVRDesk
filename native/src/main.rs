@@ -10,6 +10,7 @@ mod async_bridge;
 mod channel_genres;
 mod deploy;
 mod downloads;
+mod dvr_events;
 mod file_check;
 mod log;
 mod migration;

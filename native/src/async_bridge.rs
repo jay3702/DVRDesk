@@ -10,6 +10,29 @@ use std::sync::mpsc;
 use tokio::runtime::Runtime;
 
 pub enum Msg {
+    /// One line from the active server's change feed (`api::events`).
+    DvrEvent {
+        server_id: String,
+        event: crate::api::events::DvrEvent,
+    },
+    /// The change feed connection ended (it reconnects on its own).
+    DvrEventsDisconnected {
+        server_id: String,
+        error: Option<String>,
+    },
+    /// `/dvr`'s `guide.updated_at`, checked to tell whether the loaded
+    /// guide listings are out of date.
+    GuideUpdatedAt {
+        server_id: String,
+        result: Result<i64, String>,
+    },
+    /// A background refresh's result: `msg` is applied only if `server_id`
+    /// is still the active server, and never carries an error (a failed
+    /// background refresh keeps the data already on screen).
+    Background {
+        server_id: String,
+        msg: Box<Msg>,
+    },
     UpdateCheckResult(Result<Option<crate::api::github::UpdateInfo>, String>),
     ProbeResult {
         server_id: String,
@@ -122,11 +145,23 @@ pub enum Msg {
         result: Result<crate::api::types::Recording, String>,
         has_pass: bool,
     },
-    /// Delivered when a currently-recording guide slot's "Play Recording"
-    /// choice resolves to a real `Recording` — the caller starts playing
-    /// it directly (unlike `PastRecordingLoaded`, which navigates to a
-    /// detail screen instead).
+    /// A recording fetched by id to play right away (a finished download
+    /// picked from the Downloads screen).
     PlayFetchedRecording(Result<crate::api::types::Recording, String>),
+    /// The in-progress recording behind a currently-airing guide slot,
+    /// fetched to open the Watch Live / Play Recording dialog for it.
+    PlayChoiceRecordingLoaded {
+        server_id: String,
+        channel: crate::api::types::Channel,
+        result: Result<crate::api::types::Recording, String>,
+    },
+    /// Fresh `/dvr/jobs` fetched for `LiveAction::ResolveAiringRecording`.
+    AiringRecordingResolved {
+        server_id: String,
+        channel: crate::api::types::Channel,
+        time: i64,
+        result: Result<Vec<crate::api::guide::Job>, String>,
+    },
     GuideDefaultPaddingLoaded {
         server_id: String,
         result: Result<(i64, i64), String>,

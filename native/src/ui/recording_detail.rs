@@ -140,16 +140,33 @@ fn show_inner(
     // confirmed to return the identical, unchanged image), so the DVR's own
     // screenshot only serves as a fallback for the rare recording with no
     // guide artwork at all, not the primary choice.
-    let thumb_url = rec.image_url.as_deref().or(rec.thumbnail_url.as_deref());
-    match thumb_url {
-        Some(raw) => {
-            let url = super::thumb::resolve(server_url, raw);
-            // Sized to the panel's actual available width (clamped to a
-            // sane max) rather than a fixed constant — a fixed size wider
-            // than the panel was allocating a rect that overflowed the
-            // visible area, which could leave `ui.available_width()`
-            // negative for everything laid out after it.
-            let width = ui.available_width().max(160.0).min(HERO_MAX_WIDTH);
+    //
+    // Each candidate is tried in turn, skipping any that failed to load:
+    // the DVR sometimes hands out an `image_url` it can't serve itself
+    // (a generic `/tvbanners/generic/...png` placeholder that 404s on the
+    // DVR, confirmed via `curl` for an in-progress CNN recording), which
+    // left egui's broken-image ⚠ in place of the whole hero.
+    //
+    // Sized to the panel's actual available width (clamped to a sane max)
+    // rather than a fixed constant — a fixed size wider than the panel was
+    // allocating a rect that overflowed the visible area, which could leave
+    // `ui.available_width()` negative for everything laid out after it.
+    let width = ui.available_width().max(160.0).min(HERO_MAX_WIDTH);
+    let hero = [rec.image_url.as_deref(), rec.thumbnail_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|raw| !raw.trim().is_empty())
+        .find_map(|raw| {
+            let image = egui::Image::new(super::thumb::resolve(server_url, raw))
+                .rounding(8.0)
+                .show_loading_spinner(true);
+            let poll = image
+                .load_for_size(ui.ctx(), egui::vec2(width, width))
+                .ok()?;
+            Some((image, poll.size()))
+        });
+    match hero {
+        Some((image, natural_size)) => {
             // Sized to the image's own aspect ratio rather than a fixed
             // 16:9 — the Gracenote/TMS artwork this now prefers is
             // typically 4:3 (`tmsimg.fancybits.co`'s `w=720&h=540`
@@ -162,13 +179,6 @@ fn show_inner(
             // arrives, same idiom as the guide grid's channel-logo fix).
             // Clamped to a sane aspect range so a corrupt/degenerate image
             // can't produce a absurdly tall or thin box.
-            let image = egui::Image::new(url)
-                .rounding(8.0)
-                .show_loading_spinner(true);
-            let natural_size = image
-                .load_for_size(ui.ctx(), egui::vec2(width, width))
-                .ok()
-                .and_then(|t| t.size());
             let height = match natural_size {
                 Some(size) if size.x > 0.0 && size.y > 0.0 => {
                     (width * size.y / size.x).clamp(width * 0.4, width * 1.6)

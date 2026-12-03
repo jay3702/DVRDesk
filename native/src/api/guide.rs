@@ -228,6 +228,22 @@ pub enum ProgramStatus {
     Recording,
 }
 
+/// One `/dvr/programs` value (also the `Value` of a `programs.set` event):
+/// `"recorded-<fileID>"`, `"imported-<fileID>"`, `"recording-<jobID>"`, or
+/// a state this app doesn't badge (`None`).
+pub fn parse_program_status(status: &str) -> Option<ProgramStatus> {
+    let mut parts = status.splitn(2, '-');
+    match (parts.next().unwrap_or(""), parts.next()) {
+        ("recorded" | "imported", Some(file_id)) if !file_id.is_empty() => {
+            Some(ProgramStatus::Recorded {
+                file_id: file_id.to_string(),
+            })
+        }
+        ("recording", _) => Some(ProgramStatus::Recording),
+        _ => None,
+    }
+}
+
 /// `GET /dvr/programs` — bulk `ProgramID -> "state[-id]"` dict.
 pub async fn fetch_recorded_status(
     server_url: &str,
@@ -248,24 +264,8 @@ pub async fn fetch_recorded_status(
 
     let mut out = HashMap::new();
     for (program_id, status) in raw {
-        let mut parts = status.splitn(2, '-');
-        let state = parts.next().unwrap_or("");
-        let rest = parts.next();
-        match state {
-            "recorded" | "imported" => {
-                if let Some(file_id) = rest {
-                    out.insert(
-                        program_id,
-                        ProgramStatus::Recorded {
-                            file_id: file_id.to_string(),
-                        },
-                    );
-                }
-            }
-            "recording" => {
-                out.insert(program_id, ProgramStatus::Recording);
-            }
-            _ => {}
+        if let Some(status) = parse_program_status(&status) {
+            out.insert(program_id, status);
         }
     }
     Ok(out)

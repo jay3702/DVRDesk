@@ -114,6 +114,23 @@ pub struct App {
 
     /// The open Details / Debug Log dialog, if any.
     file_info: Option<FileInfoDialog>,
+    /// Watch Live / Play Recording, offered whenever an in-progress
+    /// recording is played from any screen (see `ui::play_choice`).
+    play_choice: Option<ui::play_choice::PlayChoice>,
+
+    /// The active server's change feed; replaced when the server changes.
+    dvr_events: Option<crate::dvr_events::Subscription>,
+    /// Whether that feed is currently connected — while it is, Recent's
+    /// timed poll is unnecessary.
+    events_connected: bool,
+    refresh: crate::dvr_events::RefreshSchedule,
+    /// The DVR's `guide.updated_at` when last checked; the guide listings
+    /// are refetched when it moves forward.
+    guide_updated_at: Option<i64>,
+    guide_next_check: Option<Instant>,
+    /// Wall-clock seconds when today's guide was last fetched — it covers
+    /// 24h from then, so it's refetched before an open window runs out.
+    guide_fetched_at: Option<i64>,
 
     /// `Some` once a genuinely newer `native-v*` release is found — see
     /// `api/github.rs`'s doc comment for why this is scoped to that tag
@@ -250,6 +267,13 @@ impl App {
             pending_pass_notice: None,
             error_notice: None,
             file_info: None,
+            play_choice: None,
+            dvr_events: None,
+            events_connected: false,
+            refresh: Default::default(),
+            guide_updated_at: None,
+            guide_next_check: None,
+            guide_fetched_at: None,
             update_info: None,
             update_dismissed: false,
 
@@ -275,6 +299,47 @@ impl App {
     /// (Recent, TV Shows, Movies) has its own list already in hand and
     /// just calls this with the item from it.
     fn start_playback(&mut self, ctx: &egui::Context, rec: &api::types::Recording) {
+        // Still being recorded: the same airing is also on live TV, so ask
+        // which one the user wants rather than assuming.
+        if !rec.completed {
+            if let Some(channel) = self.channel_for_recording(rec) {
+                self.play_choice = Some(ui::play_choice::PlayChoice {
+                    channel,
+                    recording: rec.clone(),
+                });
+                return;
+            }
+        }
+        self.play_recording(ctx, rec);
+    }
+
+    /// The channel a recording aired on, for its Watch Live option. Prefers
+    /// the loaded channel list (for the name and logo); otherwise a bare
+    /// entry with just the number, which is all the live stream URL needs.
+    fn channel_for_recording(&self, rec: &api::types::Recording) -> Option<api::types::Channel> {
+        let key = rec.channel.as_deref().map(str::trim).filter(|k| !k.is_empty())?;
+        if let ui::Loaded::Ready(channels) = &self.live.channels {
+            if let Some(c) = channels.iter().find(|c| c.number == key || c.id == key) {
+                return Some(c.clone());
+            }
+        }
+        Some(api::types::Channel {
+            id: key.to_string(),
+            name: String::new(),
+            number: key.to_string(),
+            logo_url: None,
+            source_name: None,
+            source_id: None,
+            favorited: false,
+            hd: false,
+            hidden: false,
+            station_id: None,
+            encrypted: false,
+        })
+    }
+
+    /// Plays the recording itself — `start_playback` minus the live choice.
+    fn play_recording(&mut self, ctx: &egui::Context, rec: &api::types::Recording) {
         let Some(server_url) = self.active_server_url() else {
             return;
         };
@@ -736,6 +801,39 @@ impl App {
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.bridge.rx.try_recv() {
             match msg {
+                Msg::Background { server_id, msg } => {
+                    // Re-queued and handled like any other message by a
+                    // later iteration of this same loop.
+                    if self.settings.active_server_id.as_deref() == Some(server_id.as_str()) {
+                        let _ = self.bridge.tx.send(*msg);
+                    }
+                }
+                Msg::DvrEvent { server_id, event } => {
+                    if self.settings.active_server_id.as_deref() == Some(server_id.as_str()) {
+                        self.handle_dvr_event(event);
+                    }
+                }
+                Msg::DvrEventsDisconnected { server_id, error } => {
+                    if self.settings.active_server_id.as_deref() == Some(server_id.as_str()) {
+                        if let Some(e) = error {
+                            crate::logline!("DVR change feed disconnected: {e}");
+                        }
+                        self.events_connected = false;
+                    }
+                }
+                Msg::GuideUpdatedAt { server_id, result } => {
+                    if self.settings.active_server_id.as_deref() == Some(server_id.as_str()) {
+                        match result {
+                            Ok(updated_at) => {
+                                if self.guide_updated_at.is_some_and(|prev| updated_at > prev) {
+                                    self.refresh_guide(ctx);
+                                }
+                                self.guide_updated_at = Some(updated_at);
+                            }
+                            Err(e) => crate::logline!("guide freshness check: {e}"),
+                        }
+                    }
+                }
                 Msg::UpdateCheckResult(result) => {
                     if let Ok(Some(info)) = result {
                         self.update_info = Some(info);
@@ -1107,8 +1205,61 @@ impl App {
                 },
                 Msg::PlayFetchedRecording(result) => match result {
                     Ok(rec) => self.start_playback(ctx, &rec),
-                    Err(e) => eprintln!("in-progress recording lookup: {e}"),
+                    Err(e) => {
+                        crate::logline!("recording lookup for playback: {e}");
+                        self.error_notice = Some(format!("Couldn't play the recording: {e}"));
+                    }
                 },
+                Msg::PlayChoiceRecordingLoaded {
+                    server_id,
+                    channel,
+                    result,
+                } => {
+                    if self.settings.active_server_id.as_deref() != Some(server_id.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(recording) => {
+                            self.play_choice =
+                                Some(ui::play_choice::PlayChoice { channel, recording });
+                        }
+                        // The slot is airing now either way, so fall back
+                        // to what the click did before there was a choice.
+                        Err(e) => {
+                            crate::logline!("in-progress recording lookup: {e}");
+                            self.start_playback_channel(&channel);
+                        }
+                    }
+                }
+                Msg::AiringRecordingResolved {
+                    server_id,
+                    channel,
+                    time,
+                    result,
+                } => {
+                    if self.settings.active_server_id.as_deref() != Some(server_id.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(jobs) => {
+                            let file_id =
+                                ui::live::airing_recording_file_id(&jobs, &channel.number, time);
+                            // The cache was stale; keep the fresh copy (and
+                            // re-fetch program statuses alongside it) so
+                            // the grid's indicators catch up too.
+                            self.live.jobs = ui::Loaded::Ready(jobs);
+                            self.live.recorded = ui::Loaded::Idle;
+                            match file_id {
+                                Some(file_id) => self.offer_play_choice(ctx, channel, file_id),
+                                None => self.start_playback_channel(&channel),
+                            }
+                        }
+                        Err(e) => {
+                            crate::logline!("jobs refresh for airing recording: {e}");
+                            self.start_playback_channel(&channel);
+                        }
+                    }
+                }
                 Msg::FileInfoLoaded { id, kind, result } => {
                     // Dropped if the dialog was closed or switched to
                     // another recording/view while this was in flight.
@@ -1221,8 +1372,17 @@ impl App {
         if self.settings.active_server_id.as_deref() == Some(new_id.as_str()) {
             return;
         }
+        self.change_active_server(ctx, Some(new_id));
+    }
+
+    /// The switch itself, also used when Settings changes the active
+    /// server out from under the app (see `settings_screen`): stops
+    /// playback while the previous server is still active (so its position
+    /// is saved there), makes `new_id` active, and drops everything cached
+    /// from the previous server.
+    fn change_active_server(&mut self, ctx: &egui::Context, new_id: Option<String>) {
         self.stop_playback(ctx);
-        self.settings.active_server_id = Some(new_id);
+        self.settings.active_server_id = new_id;
         if let Err(e) = self.settings.save() {
             eprintln!("settings: failed to save: {e}");
         }
@@ -1248,7 +1408,13 @@ impl App {
         self.live.history = ui::Loaded::Idle;
         self.live.default_padding = None;
         self.live.dialog = None;
-        self.live.play_choice = None;
+        self.play_choice = None;
+        self.dvr_events = None;
+        self.events_connected = false;
+        self.refresh.clear();
+        self.guide_updated_at = None;
+        self.guide_next_check = None;
+        self.guide_fetched_at = None;
         self.live.scrolled_to_now = false;
     }
 
@@ -1262,12 +1428,20 @@ impl App {
         // isn't enough here. A `Loading`/`Err` state is left alone rather
         // than re-triggered on a timer — a fetch already in flight or one
         // that just failed shouldn't get a second one stacked on top.
+        //
+        // While the DVR's change feed is connected, a loaded list is only
+        // refetched when the feed reports a recording change (which clears
+        // `last_fetched`), not on the timer.
+        let timer_due = self
+            .recent
+            .last_fetched
+            .map_or(true, |t| t.elapsed() >= RECENT_POLL_INTERVAL);
         let due = match self.recent.items {
             ui::Loaded::Idle => true,
-            ui::Loaded::Ready(_) | ui::Loaded::Err(_) => self
-                .recent
-                .last_fetched
-                .map_or(true, |t| t.elapsed() >= RECENT_POLL_INTERVAL),
+            ui::Loaded::Ready(_) => {
+                self.recent.last_fetched.is_none() || (!self.events_connected && timer_due)
+            }
+            ui::Loaded::Err(_) => timer_due,
             ui::Loaded::Loading => false,
         };
         if due {
@@ -1376,6 +1550,7 @@ impl App {
             {
                 self.live.guide = ui::Loaded::Loading;
                 let day = self.live.day;
+                self.guide_fetched_at = Some(chrono::Utc::now().timestamp());
                 let tx = self.bridge.tx.clone();
                 let ctx2 = ctx.clone();
                 self.bridge.runtime.spawn(async move {
@@ -1492,6 +1667,363 @@ impl App {
     /// (a series airing lookup, and actually creating a job/pass) need
     /// `App`'s runtime, which is why this exists as a separate step rather
     /// than being handled entirely inside `ui::live`.
+    /// Fetches the in-progress recording `file_id` so the play-choice
+    /// dialog can show its details; the dialog opens when it arrives.
+    fn offer_play_choice(
+        &mut self,
+        ctx: &egui::Context,
+        channel: api::types::Channel,
+        file_id: String,
+    ) {
+        let (Some(server_id), Some(server_url)) =
+            (self.settings.active_server_id.clone(), self.active_server_url())
+        else {
+            return;
+        };
+        let tx = self.bridge.tx.clone();
+        let ctx2 = ctx.clone();
+        self.bridge.runtime.spawn(async move {
+            let result = api::recordings::fetch_recording_by_id(&server_url, &file_id).await;
+            async_bridge::send_and_repaint(
+                &tx,
+                &ctx2,
+                Msg::PlayChoiceRecordingLoaded {
+                    server_id,
+                    channel,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn show_play_choice(&mut self, ctx: &egui::Context) {
+        use ui::play_choice::PlayChoiceResult;
+        let Some(choice) = &self.play_choice else {
+            return;
+        };
+        let Some(server_url) = self.active_server_url() else {
+            return;
+        };
+        match ui::play_choice::show(ctx, choice, &server_url) {
+            PlayChoiceResult::None => {}
+            PlayChoiceResult::Cancel => self.play_choice = None,
+            PlayChoiceResult::Live => {
+                if let Some(choice) = self.play_choice.take() {
+                    self.start_playback_channel(&choice.channel);
+                }
+            }
+            PlayChoiceResult::Recording { from_start } => {
+                if let Some(mut choice) = self.play_choice.take() {
+                    if from_start {
+                        choice.recording.playback_time = 0.0;
+                    }
+                    self.play_recording(ctx, &choice.recording);
+                }
+            }
+        }
+    }
+
+    /// Keeps one change-feed connection open to the active server — only
+    /// that one, since only its data is cached — reconnecting with backoff
+    /// whenever it drops. Checked every frame, so switching servers (or
+    /// editing the active server's URL, or removing it, in Settings) moves
+    /// the connection on the next frame.
+    fn ensure_event_subscription(&mut self, ctx: &egui::Context) {
+        let active = self.settings.active_server_id.clone().zip(self.active_server_url());
+        let current = self
+            .dvr_events
+            .as_ref()
+            .map(|s| (s.server_id.clone(), s.server_url.clone()));
+        if current == active {
+            return;
+        }
+        self.dvr_events = None;
+        self.events_connected = false;
+        self.refresh.clear();
+        self.guide_updated_at = None;
+        self.guide_next_check = None;
+        let Some((server_id, server_url)) = active else {
+            return;
+        };
+        let subscribed_url = server_url.clone();
+        let tx = self.bridge.tx.clone();
+        let ctx2 = ctx.clone();
+        let id = server_id.clone();
+        let handle = self.bridge.runtime.spawn(async move {
+            const MIN_BACKOFF: Duration = Duration::from_secs(2);
+            const MAX_BACKOFF: Duration = Duration::from_secs(60);
+            let mut backoff = MIN_BACKOFF;
+            loop {
+                let started = Instant::now();
+                let result = api::events::stream(&server_url, |event| {
+                    // Tuner/progress chatter: nothing here uses it, and
+                    // each message would otherwise wake the UI to redraw.
+                    if event.kind == "activities.set" {
+                        return;
+                    }
+                    async_bridge::send_and_repaint(
+                        &tx,
+                        &ctx2,
+                        Msg::DvrEvent {
+                            server_id: id.clone(),
+                            event,
+                        },
+                    );
+                })
+                .await;
+                async_bridge::send_and_repaint(
+                    &tx,
+                    &ctx2,
+                    Msg::DvrEventsDisconnected {
+                        server_id: id.clone(),
+                        error: result.err(),
+                    },
+                );
+                if started.elapsed() > MAX_BACKOFF {
+                    backoff = MIN_BACKOFF;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        });
+        self.dvr_events = Some(crate::dvr_events::Subscription {
+            server_id,
+            server_url: subscribed_url,
+            handle,
+        });
+    }
+
+    fn handle_dvr_event(&mut self, event: api::events::DvrEvent) {
+        use crate::dvr_events::Refresh;
+        let now = Instant::now();
+        match event.kind.as_str() {
+            "hello" => self.events_connected = true,
+            "programs.set" => {
+                // Carries the new status itself — patch it in place,
+                // unless a full fetch is in flight that may predate it.
+                if let ui::Loaded::Ready(map) = &mut self.live.recorded {
+                    match event.value.as_deref().and_then(api::guide::parse_program_status) {
+                        Some(status) => {
+                            map.insert(event.name, status);
+                        }
+                        None => {
+                            map.remove(&event.name);
+                        }
+                    }
+                } else if matches!(self.live.recorded, ui::Loaded::Loading) {
+                    self.refresh.request(Refresh::Programs, now);
+                }
+            }
+            _ => {}
+        }
+        for kind in crate::dvr_events::stale_after(&event.kind) {
+            self.refresh.request(*kind, now);
+        }
+    }
+
+    /// Runs whatever `self.refresh` says is due. Only data already loaded
+    /// is refetched (anything never loaded is fetched fresh when its screen
+    /// is first shown), in the background, keeping what's on screen until
+    /// the new copy arrives.
+    fn run_due_refreshes(&mut self, ctx: &egui::Context) {
+        use crate::dvr_events::Refresh;
+        fn loaded<T>(l: &ui::Loaded<T>) -> bool {
+            matches!(l, ui::Loaded::Ready(_) | ui::Loaded::Err(_))
+        }
+        let now = Instant::now();
+        for kind in self.refresh.take_due(now) {
+            let Some(server_url) = self.active_server_url() else {
+                return;
+            };
+            let url = server_url.clone();
+            match kind {
+                Refresh::Jobs if loaded(&self.live.jobs) => {
+                    let server_id = self.settings.active_server_id.clone().unwrap_or_default();
+                    self.spawn_refresh(ctx, "jobs", async move {
+                        api::guide::fetch_jobs(&url)
+                            .await
+                            .map(|v| Msg::GuideJobsLoaded { server_id, result: Ok(v) })
+                    });
+                }
+                Refresh::Rules if loaded(&self.live.rules) => {
+                    let server_id = self.settings.active_server_id.clone().unwrap_or_default();
+                    self.spawn_refresh(ctx, "passes", async move {
+                        api::guide::fetch_rules(&url)
+                            .await
+                            .map(|v| Msg::GuideRulesLoaded { server_id, result: Ok(v) })
+                    });
+                }
+                Refresh::Programs if loaded(&self.live.recorded) => {
+                    let server_id = self.settings.active_server_id.clone().unwrap_or_default();
+                    self.spawn_refresh(ctx, "program statuses", async move {
+                        api::guide::fetch_recorded_status(&url)
+                            .await
+                            .map(|v| Msg::GuideRecordedLoaded { server_id, result: Ok(v) })
+                    });
+                }
+                Refresh::Files => self.refresh_recording_lists(ctx, &server_url),
+                _ => {}
+            }
+        }
+        if let Some(next) = self.refresh.next_due() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+        }
+    }
+
+    fn refresh_recording_lists(&mut self, ctx: &egui::Context, server_url: &str) {
+        fn ready<T>(l: &ui::Loaded<T>) -> bool {
+            matches!(l, ui::Loaded::Ready(_))
+        }
+        // Recent refetches itself next time it's shown (or this frame, if
+        // it's showing) once `last_fetched` is cleared.
+        if ready(&self.recent.items) {
+            self.recent.last_fetched = None;
+        }
+        if ready(&self.tv_shows.shows) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "TV shows", async move {
+                api::recordings::fetch_shows(&url)
+                    .await
+                    .map(|v| Msg::ShowsLoaded(Ok(v)))
+            });
+        }
+        if let (true, Some(show_id)) = (
+            ready(&self.tv_shows.episodes),
+            self.tv_shows.episodes_show_id.clone(),
+        ) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "episodes", async move {
+                api::recordings::fetch_episodes(&url, &show_id)
+                    .await
+                    .map(|v| Msg::EpisodesLoaded { show_id, result: Ok(v) })
+            });
+        }
+        if ready(&self.movies.items) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "movies", async move {
+                api::recordings::fetch_movies(&url)
+                    .await
+                    .map(|v| Msg::MoviesLoaded(Ok(v)))
+            });
+        }
+        if ready(&self.search.shows) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "search shows", async move {
+                api::recordings::fetch_shows(&url)
+                    .await
+                    .map(|v| Msg::SearchShowsLoaded(Ok(v)))
+            });
+        }
+        if ready(&self.search.episodes) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "search episodes", async move {
+                api::recordings::fetch_all_episodes(&url)
+                    .await
+                    .map(|v| Msg::SearchEpisodesLoaded(Ok(v)))
+            });
+        }
+        if ready(&self.search.movies) {
+            let url = server_url.to_string();
+            self.spawn_refresh(ctx, "search movies", async move {
+                api::recordings::fetch_movies(&url)
+                    .await
+                    .map(|v| Msg::SearchMoviesLoaded(Ok(v)))
+            });
+        }
+    }
+
+    /// Runs `fetch` and delivers its message wrapped in `Msg::Background`;
+    /// a failure is only logged, leaving the current data in place.
+    fn spawn_refresh(
+        &self,
+        ctx: &egui::Context,
+        label: &'static str,
+        fetch: impl std::future::Future<Output = Result<Msg, String>> + Send + 'static,
+    ) {
+        let Some(server_id) = self.settings.active_server_id.clone() else {
+            return;
+        };
+        let tx = self.bridge.tx.clone();
+        let ctx2 = ctx.clone();
+        self.bridge.runtime.spawn(async move {
+            match fetch.await {
+                Ok(msg) => async_bridge::send_and_repaint(
+                    &tx,
+                    &ctx2,
+                    Msg::Background {
+                        server_id,
+                        msg: Box::new(msg),
+                    },
+                ),
+                Err(e) => crate::logline!("background refresh of {label}: {e}"),
+            }
+        });
+    }
+
+    /// Refetches the guide listings for the day on screen, keeping the
+    /// current grid until the new copy arrives.
+    fn refresh_guide(&mut self, ctx: &egui::Context) {
+        let (Some(server_id), Some(url)) =
+            (self.settings.active_server_id.clone(), self.active_server_url())
+        else {
+            return;
+        };
+        let day = self.live.day;
+        if day == 0 {
+            self.guide_fetched_at = Some(chrono::Utc::now().timestamp());
+        }
+        self.spawn_refresh(ctx, "guide", async move {
+            api::guide::fetch_guide(
+                &url,
+                ui::live::GUIDE_DURATION_SECS,
+                ui::live::day_start(day),
+            )
+            .await
+            .map(|v| Msg::GuideLoaded {
+                server_id,
+                day,
+                result: Ok(v),
+            })
+        });
+    }
+
+    /// While the guide is on screen: refetches it when the DVR has pulled
+    /// new listings since (`guide.updated_at`, checked every few minutes),
+    /// or when today's 24-hour window is getting old.
+    fn check_guide_freshness(&mut self, ctx: &egui::Context) {
+        const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+        const TODAY_MAX_AGE_SECS: i64 = 6 * 3600;
+        if !matches!(self.live.guide, ui::Loaded::Ready(_)) {
+            return;
+        }
+        let now = Instant::now();
+        if self.guide_next_check.is_some_and(|t| now < t) {
+            return;
+        }
+        self.guide_next_check = Some(now + CHECK_EVERY);
+        ctx.request_repaint_after(CHECK_EVERY);
+
+        if self.live.day == 0
+            && self
+                .guide_fetched_at
+                .is_some_and(|t| chrono::Utc::now().timestamp() - t >= TODAY_MAX_AGE_SECS)
+        {
+            self.refresh_guide(ctx);
+        }
+
+        let (Some(server_id), Some(url)) =
+            (self.settings.active_server_id.clone(), self.active_server_url())
+        else {
+            return;
+        };
+        let tx = self.bridge.tx.clone();
+        let ctx2 = ctx.clone();
+        self.bridge.runtime.spawn(async move {
+            let result = api::events::fetch_guide_updated_at(&url).await;
+            async_bridge::send_and_repaint(&tx, &ctx2, Msg::GuideUpdatedAt { server_id, result });
+        });
+    }
+
     fn handle_live_action(&mut self, ctx: &egui::Context, action: ui::live::LiveAction) {
         use ui::guide_dialog::DialogAction;
         use ui::live::LiveAction;
@@ -1515,16 +2047,29 @@ impl App {
                     );
                 });
             }
-            LiveAction::PlayRecording { file_id } => {
-                let Some(server_url) = self.active_server_url() else {
+            LiveAction::OfferPlayChoice { channel, file_id } => {
+                self.offer_play_choice(ctx, channel, file_id);
+            }
+            LiveAction::ResolveAiringRecording { channel, time } => {
+                let (Some(server_id), Some(server_url)) =
+                    (self.settings.active_server_id.clone(), self.active_server_url())
+                else {
                     return;
                 };
                 let tx = self.bridge.tx.clone();
                 let ctx2 = ctx.clone();
                 self.bridge.runtime.spawn(async move {
-                    let result =
-                        api::recordings::fetch_recording_by_id(&server_url, &file_id).await;
-                    async_bridge::send_and_repaint(&tx, &ctx2, Msg::PlayFetchedRecording(result));
+                    let result = api::guide::fetch_jobs(&server_url).await;
+                    async_bridge::send_and_repaint(
+                        &tx,
+                        &ctx2,
+                        Msg::AiringRecordingResolved {
+                            server_id,
+                            channel,
+                            time,
+                            result,
+                        },
+                    );
                 });
             }
             LiveAction::LookupSeriesAiring {
@@ -1920,8 +2465,19 @@ impl App {
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let before = (self.settings.active_server_id.clone(), self.active_server_url());
         let action =
             ui::settings::show(ui, &mut self.settings_ui, &mut self.settings, &self.deploys);
+        // Saving the server list edits `settings` directly: deleting the
+        // active server makes the first remaining one active, and its URL
+        // can be edited in place. Either way the cached data came from a
+        // different server (or address), so treat it as a switch — with the
+        // previous id put back first so playback stops against it.
+        let after_id = self.settings.active_server_id.clone();
+        if (after_id.clone(), self.active_server_url()) != before {
+            self.settings.active_server_id = before.0;
+            self.change_active_server(ctx, after_id);
+        }
 
         if let Some((server_id, url)) = action.probe_server {
             let tx = self.bridge.tx.clone();
@@ -2035,6 +2591,8 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
+        self.ensure_event_subscription(ctx);
+        self.run_due_refreshes(ctx);
 
         // Applied unconditionally every frame rather than only on change —
         // cheap and idempotent, and avoids needing a separate "did the
@@ -2231,6 +2789,7 @@ impl eframe::App for App {
         }
         if matches!(self.screen, Screen::Live) {
             self.ensure_live_loaded(ctx);
+            self.check_guide_freshness(ctx);
         }
 
         let mut toggle_watched_action: Option<(String, bool)> = None;
@@ -2496,6 +3055,7 @@ impl eframe::App for App {
             self.open_file_info(ctx, kind, &rec);
         }
         self.show_file_info(ctx);
+        self.show_play_choice(ctx);
         if let Some(rec) = download_action {
             if let Some(server_url) = self.active_server_url() {
                 use crate::downloads::Status;

@@ -236,11 +236,6 @@ pub struct LiveState {
     /// affected tuner has been rescanned.
     pub channel_name_conflicts: Vec<(String, Vec<String>)>,
     pub dialog: Option<RecordDialogState>,
-    /// Set when the user clicks a currently-airing slot that also has an
-    /// active in-progress recording — offers a choice between joining the
-    /// live tune and playing the recording that's already being written,
-    /// instead of assuming one or the other.
-    pub play_choice: Option<PlayChoiceState>,
     /// Set once the timeline has been auto-scrolled to "now" after a guide
     /// load — without this it opens scrolled to the grid's leftmost edge
     /// (whichever channel happens to have the earliest currently-known
@@ -283,7 +278,6 @@ impl Default for LiveState {
             pending_scroll_x: None,
             pending_scroll_y: None,
             dialog: None,
-            play_choice: None,
             scrolled_to_now: false,
             timeline_anchor: None,
             jump_to: None,
@@ -304,12 +298,6 @@ fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
         lerp(a.b(), b.b()),
         lerp(a.a(), b.a()),
     )
-}
-
-pub struct PlayChoiceState {
-    pub channel: Channel,
-    pub file_id: String,
-    pub title: String,
 }
 
 /// Normalizes away whitespace differences, not just case — confirmed a
@@ -511,14 +499,30 @@ pub enum LiveAction {
         file_id: String,
         has_pass: bool,
     },
-    /// The user chose "Play Recording" from `PlayChoiceState` — `App`
-    /// fetches the in-progress `Recording` and starts playing it directly
-    /// (unlike `OpenPastRecording`, which navigates to a detail screen;
-    /// here the clicked slot is airing *now*, so the natural action is to
-    /// just start watching, the same as clicking any other recording).
-    PlayRecording {
+    /// A currently-airing slot with an in-progress recording was clicked —
+    /// `App` fetches the `Recording` and offers Watch Live / Play Recording
+    /// (`ui::play_choice`) instead of assuming one or the other.
+    OfferPlayChoice {
+        channel: Channel,
         file_id: String,
     },
+    /// A currently-airing slot was clicked that the cached jobs/programs
+    /// say is recording, but the cached `/dvr/jobs` entry has no `FileID`
+    /// yet — it was fetched before the recording actually started. `App`
+    /// re-fetches the jobs, then offers the play choice if the fresh list
+    /// has a file for this slot, or tunes live if it doesn't.
+    ResolveAiringRecording {
+        channel: Channel,
+        time: i64,
+    },
+}
+
+/// The in-progress recording file for the slot on `channel` starting at
+/// `time`, if an active job has started writing one.
+pub fn airing_recording_file_id(jobs: &[Job], channel: &str, time: i64) -> Option<String> {
+    jobs.iter()
+        .find(|j| j.is_active() && !j.file_id.is_empty() && j.matches(channel, time))
+        .map(|j| j.file_id.clone())
 }
 
 pub fn show(
@@ -1537,11 +1541,22 @@ pub fn show(
                                             .get(&(chan.number.clone(), prog.start))
                                             .cloned();
                                         if let Some(file_id) = active_file_id {
-                                            state.play_choice = Some(PlayChoiceState {
+                                            action = LiveAction::OfferPlayChoice {
                                                 channel: chan.clone(),
                                                 file_id,
-                                                title: prog.title.clone(),
-                                            });
+                                            };
+                                        } else if is_scheduled || is_recording_now {
+                                            // The cached jobs list predates
+                                            // this recording starting (it's
+                                            // only fetched once per visit),
+                                            // so its `FileID` is still
+                                            // empty — re-fetch before
+                                            // deciding instead of silently
+                                            // tuning live.
+                                            action = LiveAction::ResolveAiringRecording {
+                                                channel: chan.clone(),
+                                                time: prog.start,
+                                            };
                                         } else {
                                             action = LiveAction::Play(chan.clone());
                                         }
@@ -1643,37 +1658,6 @@ pub fn show(
         }
     }
 
-    if let Some(choice) = &state.play_choice {
-        let mut open = true;
-        let mut chosen: Option<LiveAction> = None;
-        egui::Window::new(&choice.title)
-            .id(egui::Id::new(("live_play_choice", &choice.file_id)))
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(grid_center)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                ui.label("This is currently being recorded. What would you like to watch?");
-                ui.horizontal(|ui| {
-                    if ui.button("📶 Watch Live").clicked() {
-                        chosen = Some(LiveAction::Play(choice.channel.clone()));
-                    }
-                    if ui.button("⏺ Play Recording").clicked() {
-                        chosen = Some(LiveAction::PlayRecording {
-                            file_id: choice.file_id.clone(),
-                        });
-                    }
-                });
-            });
-        if let Some(chosen) = chosen {
-            action = chosen;
-            state.play_choice = None;
-        } else if !open {
-            state.play_choice = None;
-        }
-    }
-
     action
 }
 
@@ -1712,5 +1696,30 @@ mod day_tests {
             chrono::Local::now().date_naive() + chrono::Duration::days(3)
         );
         assert_eq!((start.hour(), start.minute()), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod airing_recording_tests {
+    use super::*;
+
+    fn job(json: &str) -> Job {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn finds_file_only_for_a_started_active_job_on_that_slot() {
+        let jobs = vec![
+            job(r#"{"Time":100,"Duration":3600,"Channel":"9","FileID":""}"#),
+            job(r#"{"Time":200,"Duration":3600,"Channels":["48.6"],"FileID":"101648"}"#),
+            job(r#"{"Time":300,"Duration":3600,"Channel":"5","FileID":"7","Failed":true}"#),
+        ];
+        assert_eq!(airing_recording_file_id(&jobs, "9", 100), None);
+        assert_eq!(
+            airing_recording_file_id(&jobs, "48.6", 200).as_deref(),
+            Some("101648")
+        );
+        assert_eq!(airing_recording_file_id(&jobs, "48.6", 100), None);
+        assert_eq!(airing_recording_file_id(&jobs, "5", 300), None);
     }
 }
