@@ -20,7 +20,7 @@ This file adds the decision context that is usually missing from commit messages
 - Symptom: the idle check also counted `pointer.motion()`, raw device motion. eframe 0.29 sends raw motion to the *focused* viewport whatever the pointer position, and the pop-out keeps focus while watching.
 - First fix: raw motion counted only while `pointer.has_pointer()` (pointer over that viewport). Fixed it on Ubuntu 26.04 but not on Windows. Likely cause: the pop-out is moved by dragging the video (`StartDrag`), and Windows' modal move loop can lose winit's `TrackMouseEvent` leave tracking, so no `CursorLeft` arrives and egui keeps a stale pointer position.
 - Solution: raw motion is no longer used at all. The per-frame position delta already catches movement over the window (video is drawn through mpv's render API, not a child window, so the window gets every move). Clicks and presses unchanged.
-- Validation: Linux fix confirmed by the user in the app. Windows: not yet tested.
+- Validation: confirmed by the user in the app on Ubuntu 26.04 and Windows (v2.5.2 release build).
 
 ## Native v2.5.1
 
