@@ -103,8 +103,20 @@ impl Player {
         }
     }
 
-    pub fn load_url(&self, url: &str) {
+    /// `live_edge` picks where a live HLS playlist (no `#EXT-X-ENDLIST`)
+    /// starts: at the live edge for live TV, or at its first segment
+    /// otherwise. A recording still in progress is served as exactly such
+    /// a playlist, and ffmpeg's default (`live_start_index=-3`) would open
+    /// it at the moment it's recording now, which looks just like Watch
+    /// Live. Set on every load because mpv keeps it across loads.
+    pub fn load_url(&self, url: &str, live_edge: bool) {
         unsafe {
+            set_property_runtime(
+                self.api,
+                self.handle,
+                "demuxer-lavf-o",
+                if live_edge { "" } else { "live_start_index=0" },
+            );
             let load = CString::new("loadfile").unwrap();
             let uri = CString::new(url).unwrap_or_else(|_| CString::new("").unwrap());
             let argv = [load.as_ptr(), uri.as_ptr(), std::ptr::null()];

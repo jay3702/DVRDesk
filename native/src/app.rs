@@ -448,7 +448,7 @@ impl App {
             self.mpv_needed.open = true;
             return;
         };
-        player.load_url(url);
+        player.load_url(url, now_playing.live);
         // mpv keeps `speed` across loads, so it's reset explicitly.
         self.playback_speed = 1.0;
         player.set_speed(1.0);
@@ -2550,7 +2550,7 @@ impl App {
             match &self.player {
                 Ok(player) => {
                     if play_clicked && !self.test_manifest_url.trim().is_empty() {
-                        player.load_url(self.test_manifest_url.trim());
+                        player.load_url(self.test_manifest_url.trim(), true);
                         self.test_loaded_url = Some(self.test_manifest_url.trim().to_string());
                     }
                     if ui
