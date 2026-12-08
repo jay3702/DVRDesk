@@ -12,6 +12,15 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
+## Native v2.5.3
+
+### 2026-12-08 - Native: Play Recording on an in-progress recording played live
+
+- Request: choosing Play Recording for something still recording started the live stream, not the recording.
+- Symptom: the right file was loaded, but at the live point. A still-recording file's HLS playlist has no `#EXT-X-ENDLIST`, so ffmpeg treats it as live and starts 3 segments from the end (`live_start_index=-3`).
+- Solution: `Player::load_url` sets `demuxer-lavf-o=live_start_index=0` for everything except live TV, and clears it for live TV, on every load (mpv keeps it across loads).
+- Validation: against an in-progress recording on HaleHollandCt, ffmpeg opened `stream1009.ts` by default and `stream0.ts` with the option. Not yet confirmed in the app.
+
 ## Native v2.5.2
 
 ### 2026-12-03 - Native: pop-out controls woke on any mouse movement

@@ -1,6 +1,6 @@
 [package]
 name = "dvrdesk-native"
-version = "2.5.2"
+version = "2.5.3"
 description = "DVRDesk native (Rust + egui + libmpv) — Channels DVR desktop client"
 edition = "2021"
 
