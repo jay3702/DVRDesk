@@ -12,7 +12,7 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
-## Unreleased
+## Native v2.5.4
 
 ### 2026-12-31 - Native: riding out short connection gaps
 
