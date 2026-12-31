@@ -206,6 +206,11 @@ pub struct AppSettings {
     /// feature, with no pause/rewind.
     #[serde(default)]
     pub live_buffer_gb: u32,
+    /// How many seconds behind live TV starts, held in memory to ride out
+    /// short connection gaps (see `player::connection`). Zero starts right
+    /// away. Unrelated to the on-disk live buffer above.
+    #[serde(default)]
+    pub live_delay_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -228,6 +233,7 @@ impl Default for AppSettings {
             buffer_dir: String::new(),
             cache_dir: String::new(),
             live_buffer_gb: 0,
+            live_delay_secs: 0,
         }
     }
 }

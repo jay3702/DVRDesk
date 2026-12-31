@@ -1,5 +1,6 @@
 pub mod captions;
 pub mod commercial_skip;
+pub mod connection;
 pub mod keybindings;
 pub mod mpv_sys;
 pub mod render;
@@ -109,25 +110,11 @@ impl Player {
     /// a playlist, and ffmpeg's default (`live_start_index=-3`) would open
     /// it at the moment it's recording now, which looks just like Watch
     /// Live. Set on every load because mpv keeps it across loads.
-    pub fn load_url(&self, url: &str, live_edge: bool) {
-        unsafe {
-            set_property_runtime(
-                self.api,
-                self.handle,
-                "demuxer-lavf-o",
-                if live_edge { "" } else { "live_start_index=0" },
-            );
-            let load = CString::new("loadfile").unwrap();
-            let uri = CString::new(url).unwrap_or_else(|_| CString::new("").unwrap());
-            let argv = [load.as_ptr(), uri.as_ptr(), std::ptr::null()];
-            (self.api.command)(self.handle, argv.as_ptr());
-            // mpv's `pause` property is persistent across loadfile calls —
-            // it does not reset to "playing" just because a new file was
-            // loaded. Without this, a Play click after any earlier Pause
-            // click loads the new file but leaves it sitting paused, which
-            // looks indistinguishable from "won't play anything."
-            set_property_runtime(self.api, self.handle, "pause", "no");
-        }
+    ///
+    /// `live_buffer_secs`: how far behind live TV starts, so short gaps in
+    /// the connection don't show (see `connection`). Ignored otherwise.
+    pub fn load_url(&self, url: &str, live_edge: bool, live_buffer_secs: u32) {
+        unsafe { load(self.api, self.handle, url, live_edge, live_buffer_secs) }
     }
 
     /// Actually releases the current file (closes the underlying DVR
@@ -192,22 +179,25 @@ impl Player {
     /// current file failed to load or play, if it did — otherwise a failed
     /// load just leaves a black player with no explanation.
     pub fn take_load_error(&self) -> Option<String> {
-        let mut error = None;
-        unsafe {
-            loop {
-                let event = (self.api.wait_event)(self.handle, 0.0);
-                if event.is_null() || (*event).event_id == mpv_sys::MPV_EVENT_NONE {
-                    break;
-                }
-                if (*event).event_id == mpv_sys::MPV_EVENT_END_FILE && !(*event).data.is_null() {
-                    let end = &*((*event).data as *const mpv_sys::mpv_event_end_file);
-                    if end.reason == mpv_sys::MPV_END_FILE_REASON_ERROR {
-                        error = Some(mpv_error_string(self.api, end.error));
-                    }
-                }
-            }
-        }
-        error
+        unsafe { drain_events(self.api, self.handle) }
+    }
+
+    /// Playback is held up waiting for data, whether at the start (filling
+    /// the live TV buffer) or because the buffer ran dry.
+    pub fn waiting_for_data(&self) -> bool {
+        unsafe { get_flag(self.api, self.handle, "paused-for-cache").unwrap_or(false) }
+    }
+
+    /// Timestamp of the last buffered data; it advances while data arrives.
+    /// (mpv's `cache-speed` can't tell: it keeps its last value when data
+    /// stops coming.)
+    pub fn buffered_until(&self) -> Option<f64> {
+        unsafe { get_double(self.api, self.handle, "demuxer-cache-time") }
+    }
+
+    /// While `waiting_for_data`, how full the buffer is (0–100).
+    pub fn buffering_percent(&self) -> i64 {
+        unsafe { get_int64(self.api, self.handle, "cache-buffering-state").unwrap_or(0) }
     }
 
     /// The file or URL mpv considers current, exactly as passed to
@@ -409,6 +399,41 @@ pub fn paint_callback(
             }
         })),
     }
+}
+
+/// `Player::load_url` for a bare handle.
+unsafe fn load(api: &MpvApi, handle: MpvHandle, url: &str, live: bool, live_buffer_secs: u32) {
+    for (name, value) in connection::load_options(url, live, live_buffer_secs) {
+        set_property_runtime(api, handle, name, &value);
+    }
+    let load = CString::new("loadfile").unwrap();
+    let uri = CString::new(url).unwrap_or_else(|_| CString::new("").unwrap());
+    let argv = [load.as_ptr(), uri.as_ptr(), std::ptr::null()];
+    (api.command)(handle, argv.as_ptr());
+    // mpv's `pause` property is persistent across loadfile calls — it does
+    // not reset to "playing" just because a new file was loaded. Without
+    // this, a Play click after any earlier Pause click loads the new file
+    // but leaves it sitting paused, which looks indistinguishable from
+    // "won't play anything."
+    set_property_runtime(api, handle, "pause", "no");
+}
+
+/// `Player::take_load_error` for a bare handle.
+unsafe fn drain_events(api: &MpvApi, handle: MpvHandle) -> Option<String> {
+    let mut error = None;
+    loop {
+        let event = (api.wait_event)(handle, 0.0);
+        if event.is_null() || (*event).event_id == mpv_sys::MPV_EVENT_NONE {
+            break;
+        }
+        if (*event).event_id == mpv_sys::MPV_EVENT_END_FILE && !(*event).data.is_null() {
+            let end = &*((*event).data as *const mpv_sys::mpv_event_end_file);
+            if end.reason == mpv_sys::MPV_END_FILE_REASON_ERROR {
+                error = Some(mpv_error_string(api, end.error));
+            }
+        }
+    }
+    error
 }
 
 unsafe fn mpv_error_string(api: &MpvApi, code: i32) -> String {

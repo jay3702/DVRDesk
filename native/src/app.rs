@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::api;
 use crate::async_bridge::{self, AsyncBridge, Msg};
 use crate::player::captions::{CaptionKind, CaptionMode, CaptionTrack};
+use crate::player::connection::{LiveReopen, StallWatch, Step};
 use crate::player::Player;
 use crate::screen::Screen;
 use crate::state::now_playing::NowPlaying;
@@ -79,6 +80,9 @@ pub struct App {
     /// its current `path`, position/duration/tracks still describe the
     /// previous file — see `player_on_current_file`.
     playing_url: String,
+    /// Reopens a live channel whose stream ended (see `player::connection`).
+    live_reopen: LiveReopen,
+    stall_watch: StallWatch,
 
     /// Last time the player overlay saw pointer activity (movement, click,
     /// or press) — reset whenever a new playback session starts. Drives
@@ -252,6 +256,8 @@ impl App {
 
             player_pip: false,
             playing_url: String::new(),
+            live_reopen: LiveReopen::default(),
+            stall_watch: StallWatch::default(),
             player_controls_active_since: Instant::now(),
             scrub_thumbs: Default::default(),
 
@@ -448,11 +454,13 @@ impl App {
             self.mpv_needed.open = true;
             return;
         };
-        player.load_url(url, now_playing.live);
+        player.load_url(url, now_playing.live, self.settings.live_delay_secs);
         // mpv keeps `speed` across loads, so it's reset explicitly.
         self.playback_speed = 1.0;
         player.set_speed(1.0);
         self.playing_url = url.to_string();
+        self.live_reopen = LiveReopen::default();
+        self.stall_watch = StallWatch::default();
 
         self.now_playing = Some(now_playing);
         self.has_applied_resume = false;
@@ -491,6 +499,60 @@ impl App {
             Ok(player) => player.path().as_deref() == Some(self.playing_url.as_str()),
             Err(_) => false,
         }
+    }
+
+    /// Reopens a live channel whose stream ended, for up to a couple of
+    /// minutes. `error` is mpv's load error this frame, if any; it's handed
+    /// back when it should be reported instead (a channel that never played,
+    /// or one that stayed down too long).
+    fn tick_live_reopen(&mut self, error: Option<String>) -> Option<String> {
+        if !self.now_playing.as_ref().is_some_and(|n| n.live) {
+            return error;
+        }
+        let on_current_file = self.player_on_current_file();
+        let Ok(player) = &self.player else {
+            return error;
+        };
+        let position = player.position_secs().filter(|_| on_current_file);
+        let eof = on_current_file && player.eof_reached();
+        let step = self
+            .live_reopen
+            .tick(Instant::now(), position, eof, error.is_some());
+        match step {
+            Step::Reopen => {
+                crate::logline!("live stream ended, reopening: {}", self.playing_url);
+                player.load_url(&self.playing_url, true, self.settings.live_delay_secs);
+                // The reopened stream starts with no caption track selected.
+                self.applied_caption_sid = None;
+                None
+            }
+            Step::GiveUp => Some("the connection was lost and didn't come back".to_string()),
+            Step::Nothing if self.live_reopen.has_played() => None,
+            Step::Nothing => error,
+        }
+    }
+
+    /// The message to show over the video while playback is interrupted.
+    fn connection_status(&mut self) -> Option<String> {
+        let on_current_file = self.player_on_current_file();
+        let (Some(now_playing), Ok(player)) = (&self.now_playing, &self.player) else {
+            return None;
+        };
+        if self.live_reopen.reconnecting() {
+            return Some("Reconnecting…".to_string());
+        }
+        // A recording that stopped well short of its end: retries ran out.
+        if !now_playing.live && on_current_file && player.eof_reached() {
+            let left = player.duration_secs()? - player.position_secs()?;
+            return (left > 10.0)
+                .then(|| "Connection lost. Close and play again to continue.".to_string());
+        }
+        self.stall_watch.tick(
+            Instant::now(),
+            player.waiting_for_data() && !player.paused(),
+            player.buffered_until(),
+            player.buffering_percent(),
+        )
     }
 
     fn tick_captions(&mut self) {
@@ -2550,7 +2612,7 @@ impl App {
             match &self.player {
                 Ok(player) => {
                     if play_clicked && !self.test_manifest_url.trim().is_empty() {
-                        player.load_url(self.test_manifest_url.trim(), true);
+                        player.load_url(self.test_manifest_url.trim(), true, 0);
                         self.test_loaded_url = Some(self.test_manifest_url.trim().to_string());
                     }
                     if ui
@@ -3104,8 +3166,13 @@ impl eframe::App for App {
             }
         }
 
-        if let (Some(now_playing), Ok(player)) = (&self.now_playing, &self.player) {
-            if let Some(error) = player.take_load_error() {
+        let load_error = match (&self.now_playing, &self.player) {
+            (Some(_), Ok(player)) => player.take_load_error(),
+            _ => None,
+        };
+        let load_error = self.tick_live_reopen(load_error);
+        if let Some(now_playing) = &self.now_playing {
+            if let Some(error) = load_error {
                 let mut message = format!("Couldn't play \"{}\": {error}.", now_playing.title);
                 let file_status = self
                     .active_server_url()
@@ -3154,6 +3221,7 @@ impl eframe::App for App {
             self.tick_commercial_skip();
         }
 
+        let connection_status = self.connection_status();
         let mut close_playback = false;
         let mut new_caption_mode = None;
         let mut new_skip_ads = None;
@@ -3184,6 +3252,7 @@ impl eframe::App for App {
                     self.settings.keep_player_controls_visible,
                     &mut self.player_controls_active_since,
                     &self.scrub_thumbs,
+                    connection_status.as_deref(),
                 );
                 close_playback = action.close;
                 new_caption_mode = action.new_caption_mode;

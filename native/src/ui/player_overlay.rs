@@ -97,6 +97,7 @@ struct View<'a> {
     pip: bool,
     keep_controls_visible: bool,
     thumbs: &'a crate::player::thumbs::Thumbnails,
+    connection_status: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,6 +118,7 @@ pub fn show(
     keep_controls_visible: bool,
     controls_active_since: &mut Instant,
     thumbs: &crate::player::thumbs::Thumbnails,
+    connection_status: Option<&str>,
 ) -> PlayerOverlayAction {
     let mut view = View {
         player,
@@ -133,6 +135,7 @@ pub fn show(
         pip,
         keep_controls_visible,
         thumbs,
+        connection_status,
     };
     let mut action = PlayerOverlayAction::default();
 
@@ -829,6 +832,27 @@ fn body(
                 ctx.data_mut(|d| {
                     d.insert_temp(egui::Id::new("player_docked_video_size"), rect.size())
                 });
+            });
+    }
+
+    // Floating like the stats panel below, and never in the pointer's way.
+    if let Some(status) = view.connection_status {
+        egui::Area::new(egui::Id::new("player_connection_status"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(egui::Color32::from_black_alpha(200))
+                    .rounding(6.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(status)
+                                .size(18.0)
+                                .color(egui::Color32::WHITE),
+                        );
+                    });
             });
     }
 

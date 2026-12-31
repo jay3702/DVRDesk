@@ -12,6 +12,22 @@
 
 This file adds the decision context that is usually missing from commit messages and GitHub activity history. Entries should stay concise and focus on why a change was made, what symptoms were observed, and how the solution was validated.
 
+## Unreleased
+
+### 2026-12-31 - Native: riding out short connection gaps
+
+- Request: playback stalled on Starlink, where the connection is good but has occasional short gaps.
+- Symptoms (local server that freezes or drops a 6 Mbps stream): recordings buffer far ahead (mpv's 150 MB) and ride out freezes, but mpv stops reconnecting about 11 s after a drop, so playback ended when the buffer ran out. An in-progress recording (HLS) ended after any failed playlist refresh. Live TV had about 1 s buffered, stalled on any gap, and ended for good on a drop.
+- Solution (`player::connection`):
+  - mpv reconnect options per stream type, for about two minutes on recordings. Silent connections time out after 15 s (live) or 30 s (recordings) instead of 60 s.
+  - HLS also gets `reconnect_on_network_error`. Reopening isn't an option there: the DVR's playlist isn't marked `EVENT`, so ffmpeg can't seek it and it would restart from the beginning. Other streams don't get it, because it delays the error for an unreachable server.
+  - Settings > Live TV Buffer (Off / 5 / 10 s, off by default) starts live TV that far behind, using `cache-pause-initial` and `cache-pause-wait`. It costs that much tune time.
+  - A live channel whose stream ends is reopened every 5 s for up to 2 minutes. One that never played still reports its error at once.
+  - "Buffering… N%" / "Reconnecting…" over the video. "No data" is judged by `demuxer-cache-time` not advancing; `cache-speed` keeps its last value when data stops.
+- Known limits: live TV loses whatever aired during a drop, and the picture can hold for about that long even with a buffer. Retry waits double (up to about a minute), so a recording with an empty buffer can resume a while after the connection does.
+- Validation: unit tests, plus `live_reopen_with_mpv` (ignored test, real headless mpv) against the local server: 3 s and 25 s drops, 8 s and 35 s freezes. Buffering messages confirmed by the user in the app over Starlink.
+- Follow-up: frequent buffering remained because one connection from the DVR got only 5 to 9 Mbps (dips to 2) against a 7 Mbps recording, while four together got 17. No client buffer fixes that. Switching the Linux DVR host's TCP congestion control to BBR (`net.ipv4.tcp_congestion_control=bbr`) made a huge difference, per the user. A streaming quality setting (the DVR's lower HLS variants) was considered and not needed for now.
+
 ## Native v2.5.3
 
 ### 2026-12-08 - Native: Play Recording on an in-progress recording played live

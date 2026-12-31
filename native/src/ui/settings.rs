@@ -506,6 +506,22 @@ pub fn show(
         ui.add_space(8.0);
         ui.separator();
 
+        ui.heading("Live TV Buffer");
+        ui.label(
+            "Starts live TV a few seconds behind, so short gaps in your internet connection don't \
+             interrupt it. Channels take that much longer to start. Applies to the next channel \
+             you open.",
+        );
+        ui.horizontal(|ui| {
+            for (secs, label) in [(0, "Off"), (5, "5 seconds"), (10, "10 seconds")] {
+                if ui.radio_value(&mut settings.live_delay_secs, secs, label).changed() {
+                    action.settings_changed = true;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+
         ui.heading("Diagnostics");
         if ui
             .checkbox(&mut settings.diagnostics_enabled, "Enable diagnostics tools in player (Stats/Copy Report)")
