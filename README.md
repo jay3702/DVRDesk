@@ -83,6 +83,61 @@ Run it on one computer that stays on, ideally the one running Channels DVR. Ever
 
 To set it up by hand, or on a NAS or Raspberry Pi, see the [guide-history-service README](guide-history-service/README.md).
 
+## Watching away from home
+
+If video keeps pausing to buffer when you're away from home:
+
+- **For occasional short gaps,** set **Settings → Live TV Buffer** to 5 or 10 seconds. Live channels take that much longer to start, but short gaps won't interrupt them. Recordings already buffer ahead.
+- **For constant buffering on a connection that tests fast,** the cause may be packet loss between you and the DVR, which is common on satellite, cellular and busy Wi-Fi. Video plays over a single connection, and most systems slow a connection down sharply when packets are lost. Turning on **BBR** on the DVR computer often helps, because it copes better with loss.
+
+BBR won't help if the DVR's upload speed is lower than the video needs. HD recordings often need 7 Mbps or more.
+
+BBR is a setting of the DVR computer's operating system, not of Channels DVR or DVRDesk. It applies to everything that computer sends, and it can take more than its share of a full upload link. Restart playback after changing it.
+
+### Linux DVR
+
+Turn it on until the next reboot:
+
+```sh
+sudo modprobe tcp_bbr
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+```
+
+If it helps, make it permanent:
+
+```sh
+echo tcp_bbr | sudo tee /etc/modules-load.d/bbr.conf
+echo 'net.ipv4.tcp_congestion_control=bbr' | sudo tee /etc/sysctl.d/99-bbr.conf
+```
+
+To undo it, delete those two files and run `sudo sysctl -w net.ipv4.tcp_congestion_control=cubic` (`cubic` is the usual default). If Channels DVR runs in a container, it may not pick up the change. Some NAS systems don't include BBR.
+
+### Windows DVR
+
+Windows 11 22H2 and later include a version called BBR2. We haven't tested it with Channels DVR, and some people report that it breaks connections between programs on the same PC. In PowerShell, run as administrator:
+
+```powershell
+# Show the current setting, so you can put it back
+Get-NetTCPSetting | Select SettingName, CongestionProvider
+
+netsh int tcp set supplemental template=Internet congestionprovider=bbr2
+```
+
+Then check that `http://localhost:8089` still opens on that PC. If it doesn't, or other programs misbehave, try this workaround:
+
+```powershell
+netsh int ipv4 set global loopbacklargemtu=disable
+netsh int ipv6 set global loopbacklargemtu=disable
+```
+
+To undo everything:
+
+```powershell
+netsh int tcp set supplemental template=Internet congestionprovider=cubic
+netsh int ipv4 set global loopbacklargemtu=enable
+netsh int ipv6 set global loopbacklargemtu=enable
+```
+
 ## Coming from DVRDesk 1.x
 
 Your servers and preferences can come with you:
